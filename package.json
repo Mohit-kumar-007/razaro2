@@ -1,0 +1,33 @@
+{
+  "name": "razorpay-webhook-toolkit",
+  "version": "1.0.0",
+  "description": "Razorpay Webhook Reliability & DX Toolkit — raw-body signature verification, deduplication, async processing, and offline replay simulator.",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "simulate": "node replayer/simulate.js",
+    "db:init": "node src/db.js --init"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "dependencies": {
+    "axios": "^1.7.2",
+    "chalk": "^4.1.2",
+    "dotenv": "^16.4.5",
+    "express": "^4.19.2",
+    "pg": "^8.12.0",
+    "uuid": "^10.0.0"
+  },
+  "keywords": [
+    "razorpay",
+    "webhook",
+    "hmac",
+    "signature-verification",
+    "deduplication",
+    "idempotency"
+  ],
+  "author": "Razaro DX Toolkit",
+  "license": "MIT"
+}
