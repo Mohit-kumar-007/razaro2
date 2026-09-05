@@ -1,47 +1,23 @@
-/**
- * verifier.js — Razorpay HMAC-SHA256 webhook signature verification
- *
- * ─── WHY RAW BYTES MATTER ────────────────────────────────────────────────────
- * Razorpay computes the signature over the exact bytes it sent in the HTTP body.
- * The most common developer mistake (confirmed across razorpay-python/php/node
- * GitHub issues) is:
- *
- *   // ❌ WRONG — body has been parsed and re-serialised
- *   crypto.createHmac('sha256', secret).update(JSON.stringify(req.body)).digest('hex')
- *
- *   // ✅ CORRECT — raw bytes captured via express.raw()
- *   crypto.createHmac('sha256', secret).update(req.body).digest('hex')
- *
- * JSON.stringify re-serialisation can:
- *   1. Reorder object keys
- *   2. Remove whitespace / add whitespace
- *   3. Change Unicode escape sequences
- * Any of these produce a different byte sequence → different HMAC → 400 error.
- * ─────────────────────────────────────────────────────────────────────────────
- */
+// HMAC-SHA256 signature verification for Razorpay webhooks.
+//
+// Razorpay signs the exact bytes it sent. The common mistake (this shows up
+// a lot in razorpay-python/php/node issues) is parsing the body then
+// re-stringifying it before hashing:
+//
+//   crypto.createHmac('sha256', secret).update(JSON.stringify(req.body))  // wrong
+//   crypto.createHmac('sha256', secret).update(req.body)                  // right, req.body is a Buffer
+//
+// Re-serialising can reorder keys, change whitespace, or change unicode
+// escaping - any of that gives you a different HMAC and a 400.
 
 'use strict';
 
 const crypto = require('crypto');
 const logger = require('./logger');
 
-/**
- * @typedef {Object} VerificationResult
- * @property {boolean} valid          - Whether the signature matched
- * @property {string}  [reason]       - Human-readable reason for failure (DX)
- * @property {string}  [diagnostic]   - Developer-actionable fix description
- */
-
-/**
- * Verify a Razorpay webhook signature.
- *
- * @param {Buffer|string} rawBody          - The raw request body (must NOT be parsed)
- * @param {string}        receivedSig      - Value of X-Razorpay-Signature header
- * @param {string}        secret           - Webhook secret from Razorpay Dashboard
- * @returns {VerificationResult}
- */
+// returns { valid, reason?, diagnostic? } - rawBody must be the unparsed
+// Buffer/string, not a parsed object
 function verifySignature(rawBody, receivedSig, secret) {
-  // Guard: secret must be configured
   if (!secret) {
     return {
       valid: false,
@@ -52,7 +28,6 @@ function verifySignature(rawBody, receivedSig, secret) {
     };
   }
 
-  // Guard: signature header must be present
   if (!receivedSig) {
     return {
       valid: false,
@@ -63,7 +38,8 @@ function verifySignature(rawBody, receivedSig, secret) {
     };
   }
 
-  // Guard: rawBody must be a Buffer — if it's a parsed object the HMAC will always fail
+  // if this isn't a Buffer/string, something upstream already parsed it and
+  // the HMAC below will never match
   if (!Buffer.isBuffer(rawBody) && typeof rawBody !== 'string') {
     logger.diagnostic(
       'rawBody is neither a Buffer nor a string. ' +
@@ -89,11 +65,8 @@ function verifySignature(rawBody, receivedSig, secret) {
   const signaturesMatch = timingSafeEqual(expectedSig, receivedSig);
 
   if (!signaturesMatch) {
-    // ─── DX Diagnostic ────────────────────────────────────────────────────────
-    // Determine if the mismatch is due to re-serialisation (the #1 bug).
-    // We detect this by computing the HMAC of the re-serialised JSON and
-    // comparing it with the received signature. If THAT matches, we know
-    // the developer is hashing the wrong thing.
+    // check if the mismatch is the re-serialisation bug specifically: hash
+    // the re-serialised JSON too and see if THAT matches instead
     let diagnostic =
       'Signature mismatch. Possible causes:\n' +
       '  1. Wrong WEBHOOK_SECRET (check Dashboard → Settings → Webhooks).\n' +
@@ -112,7 +85,7 @@ function verifySignature(rawBody, receivedSig, secret) {
         .digest('hex');
 
       if (timingSafeEqual(reserialisedSig, receivedSig)) {
-        // Confirmed: the sender hashed the re-serialised JSON, not raw bytes
+        // yep, that's it - they hashed the re-serialised JSON, not raw bytes
         diagnostic =
           '🔴 CONFIRMED RE-SERIALISATION BUG DETECTED:\n' +
           '  The signature matches the re-serialised JSON, NOT the raw bytes.\n' +
@@ -142,14 +115,7 @@ function verifySignature(rawBody, receivedSig, secret) {
   return { valid: true };
 }
 
-/**
- * Constant-time string comparison to avoid timing attacks.
- * Falls back gracefully if lengths differ (they can't match anyway).
- *
- * @param {string} a
- * @param {string} b
- * @returns {boolean}
- */
+// constant-time compare so we're not leaking timing info on the signature check
 function timingSafeEqual(a, b) {
   if (a.length !== b.length) return false;
   return crypto.timingSafeEqual(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'));

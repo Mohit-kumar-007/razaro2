@@ -1,18 +1,9 @@
-/**
- * processor.js — Async event processor (simulates a background job queue)
- *
- * In production you would replace the in-memory queue here with:
- *   - BullMQ + Redis
- *   - RabbitMQ / SQS
- *   - Postgres LISTEN/NOTIFY
- *
- * For this toolkit we use a lightweight in-process queue so the demo
- * works without any additional infrastructure.
- *
- * Key design: the webhook receiver calls enqueue() and immediately
- * returns 200 OK to Razorpay. The worker loop processes events in the
- * background, preventing Razorpay from retrying due to slow responses.
- */
+// A dead-simple in-memory queue standing in for the real thing (BullMQ,
+// SQS, Postgres LISTEN/NOTIFY, whatever) - good enough for a demo that
+// shouldn't need extra infra to run.
+//
+// server.js calls enqueue() and sends 200 immediately; this worker loop
+// does the actual processing after the fact so Razorpay never waits on it.
 
 'use strict';
 
@@ -21,18 +12,10 @@ const logger = require('./logger');
 
 const DELAY_MS = parseInt(process.env.PROCESSOR_DELAY_MS || '50', 10);
 
-/** @type {Array<{eventId: string, eventType: string, payload: object}>} */
 const queue = [];
 let workerRunning = false;
 
-/**
- * Enqueue an event for async processing.
- * Returns immediately — the caller should have already sent 200 to Razorpay.
- *
- * @param {string} eventId
- * @param {string} eventType
- * @param {object} payload  - Parsed JSON payload
- */
+// assumes the caller already responded 200 to Razorpay
 function enqueue(eventId, eventType, payload) {
   queue.push({ eventId, eventType, payload });
   logger.info(`Event enqueued for async processing. queue_length=${queue.length}`, {
@@ -46,10 +29,7 @@ function enqueue(eventId, eventType, payload) {
   }
 }
 
-/**
- * Background worker — drains the queue one item at a time.
- * Uses setImmediate + setTimeout to stay non-blocking.
- */
+// drains the queue one job at a time
 async function runWorker() {
   while (queue.length > 0) {
     const job = queue.shift();
@@ -57,7 +37,7 @@ async function runWorker() {
       await processEvent(job);
     } catch (err) {
       logger.error(`Failed to process event ${job.eventId}`, { message: err.message });
-      // In production: push to a dead-letter queue / retry with back-off
+      // no dead-letter queue here, this is a demo - would want one for real use
     }
     if (DELAY_MS > 0) {
       await sleep(DELAY_MS);
@@ -66,12 +46,7 @@ async function runWorker() {
   workerRunning = false;
 }
 
-/**
- * Handle a single webhook event.
- * Extend this switch with your business logic.
- *
- * @param {{eventId: string, eventType: string, payload: object}} job
- */
+// add real business logic to the switch cases below as needed
 async function processEvent({ eventId, eventType, payload }) {
   logger.proc(`Processing event ${eventId} (type: ${eventType})`);
 
@@ -111,12 +86,10 @@ async function processEvent({ eventId, eventType, payload }) {
   logger.success(`✅ Event ${eventId} processed and marked complete.`);
 }
 
-/** Simple Promise-based sleep */
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-/** Expose queue length for health checks */
 function getQueueLength() {
   return queue.length;
 }

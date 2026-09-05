@@ -1,41 +1,16 @@
-/**
- * dedup.js — PostgreSQL-backed event deduplication
- *
- * Uses the webhook_events table (created by db.js) to perform atomic
- * check-and-insert operations. The PRIMARY KEY constraint on event_id
- * acts as the database-level uniqueness guarantee — no race conditions.
- *
- * Flow:
- *   1. INSERT ... ON CONFLICT DO NOTHING
- *   2. If rowCount === 0 → event was already seen (duplicate)
- *   3. If rowCount === 1 → first time we've seen this event (new)
- *
- * Why not SELECT then INSERT?
- *   A two-step SELECT + INSERT has a race condition window where two
- *   concurrent requests for the same event_id both pass the SELECT check
- *   and both try to INSERT. The ON CONFLICT approach is atomic.
- */
+// Dedup against the webhook_events table using event_id as the primary key.
+//
+// Deliberately not doing SELECT then INSERT - two concurrent requests for
+// the same event_id could both pass the SELECT and both try to insert.
+// One INSERT ... ON CONFLICT is atomic and sidesteps that entirely.
 
 'use strict';
 
 const { query } = require('./db');
 const logger = require('./logger');
 
-/**
- * @typedef {Object} DedupResult
- * @property {boolean} isDuplicate   - true if this event_id was seen before
- * @property {string}  eventId       - The event ID that was checked
- */
-
-/**
- * Atomically check if an event has been seen before, and record it if not.
- *
- * @param {string} eventId      - Razorpay event ID (from X-Razorpay-Event-Id header)
- * @param {string} eventType    - e.g. "payment.authorized"
- * @param {boolean} sigValid    - Whether the signature was valid
- * @param {string} rawPayload   - Raw JSON string (for audit log)
- * @returns {Promise<DedupResult>}
- */
+// checks if we've seen this event_id before and records it if not, in one
+// atomic query. returns { isDuplicate, eventId }
 async function checkAndRecord(eventId, eventType, sigValid, rawPayload) {
   const sql = `
     INSERT INTO webhook_events
@@ -48,8 +23,8 @@ async function checkAndRecord(eventId, eventType, sigValid, rawPayload) {
     RETURNING (xmax = 0) AS is_new_row
   `;
 
-  // xmax = 0 means the row was freshly inserted (no conflict).
-  // xmax > 0 means an existing row was updated (conflict → duplicate).
+  // xmax = 0 means it was a fresh insert; anything else means we hit the
+  // ON CONFLICT branch, i.e. it's a duplicate
   const result = await query(sql, [eventId, eventType, sigValid, rawPayload]);
 
   const isNew = result.rows[0]?.is_new_row === true;
@@ -64,12 +39,6 @@ async function checkAndRecord(eventId, eventType, sigValid, rawPayload) {
   };
 }
 
-/**
- * Mark an event as successfully processed.
- *
- * @param {string} eventId
- * @returns {Promise<void>}
- */
 async function markProcessed(eventId) {
   await query(
     `UPDATE webhook_events SET processed = true WHERE event_id = $1`,
@@ -77,12 +46,7 @@ async function markProcessed(eventId) {
   );
 }
 
-/**
- * Retrieve a stored event by ID (for debugging / inspection).
- *
- * @param {string} eventId
- * @returns {Promise<object|null>}
- */
+// mostly for poking at things in a REPL
 async function getEvent(eventId) {
   const result = await query(
     `SELECT * FROM webhook_events WHERE event_id = $1`,
@@ -91,12 +55,6 @@ async function getEvent(eventId) {
   return result.rows[0] || null;
 }
 
-/**
- * List recent webhook events (most recent first).
- *
- * @param {number} [limit=20]
- * @returns {Promise<object[]>}
- */
 async function listEvents(limit = 20) {
   const result = await query(
     `SELECT event_id, event_type, received_at, signature_valid, processed, attempts

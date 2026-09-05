@@ -1,25 +1,15 @@
-/**
- * server.js — Razorpay Webhook Receiver
- *
- * ─── CRITICAL MIDDLEWARE ORDER ───────────────────────────────────────────────
- * The webhook route uses express.raw() NOT express.json().
- * This is intentional and is the exact fix for the #1 reported Razorpay bug:
- * re-parsing JSON before HMAC verification changes the byte sequence and
- * breaks the signature check.
- *
- * We apply express.json() globally AFTER the webhook route so other API
- * endpoints can still parse JSON bodies normally.
- * ─────────────────────────────────────────────────────────────────────────────
- *
- * Endpoint:   POST /webhook
- * Headers:    X-Razorpay-Signature, X-Razorpay-Event-Id (optional but preferred)
- * Body:       Raw JSON bytes (Content-Type: application/json)
- *
- * Response matrix:
- *   200 OK                       – Valid signature, event accepted (new or duplicate)
- *   400 Bad Request + JSON body  – Signature verification failed, with diagnostic
- *   500 Internal Server Error    – Unexpected server error
- */
+// Webhook receiver for Razorpay events.
+//
+// Important: /webhook uses express.raw(), not express.json(). This is on
+// purpose. If you let express.json() parse the body first and then
+// JSON.stringify() it again before hashing, the bytes change and the HMAC
+// check fails - that's the #1 bug people hit with Razorpay webhooks.
+//
+// express.json() is still applied globally, just after this route, so
+// other endpoints can parse JSON normally.
+//
+// POST /webhook -> 200 if accepted/duplicate, 400 if signature check fails
+// (with a diagnostic message), 500 on unexpected errors.
 
 'use strict';
 
@@ -38,7 +28,7 @@ const app = express();
 const PORT = parseInt(process.env.PORT || '3000', 10);
 const WEBHOOK_SECRET = process.env.WEBHOOK_SECRET;
 
-// ─── Health check (no body parsing needed) ──────────────────────────────────
+// health check, no body parsing needed
 app.get('/health', (_req, res) => {
   res.json({
     status: 'ok',
@@ -47,17 +37,14 @@ app.get('/health', (_req, res) => {
   });
 });
 
-// ─── Webhook endpoint ────────────────────────────────────────────────────────
-//
-// express.raw({ type: 'application/json' }) captures the body as a raw Buffer.
-// This MUST come before any global express.json() middleware.
-// The raw Buffer is what Razorpay signed — do not parse it before verification.
-//
+// express.raw captures the body as a Buffer before anything parses it.
+// Has to come before the global express.json() below - that Buffer is
+// what Razorpay actually signed.
 app.post(
   '/webhook',
   express.raw({ type: 'application/json' }),
   async (req, res) => {
-    const requestId = uuidv4().slice(0, 8); // short ID for log correlation
+    const requestId = uuidv4().slice(0, 8); // for correlating log lines
     const startMs = Date.now();
 
     logger.info(`[${requestId}] Incoming webhook`, {
@@ -67,13 +54,11 @@ app.post(
       body_length: req.body?.length,
     });
 
-    // ── Step 1: Extract headers ──────────────────────────────────────────────
     const receivedSig = req.headers['x-razorpay-signature'];
-    // Razorpay sends X-Razorpay-Event-Id for dedup; fall back to a generated ID
+    // Razorpay sends this for dedup; fall back to a generated id if it's missing
     const eventId =
       req.headers['x-razorpay-event-id'] || `local-${uuidv4()}`;
 
-    // ── Step 2: Signature verification (raw bytes) ───────────────────────────
     const verification = verifySignature(req.body, receivedSig, WEBHOOK_SECRET);
 
     if (!verification.valid) {
@@ -94,7 +79,7 @@ app.post(
 
     logger.success(`[${requestId}] Signature verified ✓`);
 
-    // ── Step 3: Parse payload (AFTER verification) ───────────────────────────
+    // only parse after the signature check passes
     let parsedPayload;
     try {
       parsedPayload = JSON.parse(req.body.toString('utf8'));
@@ -108,7 +93,6 @@ app.post(
 
     const eventType = parsedPayload.event || 'unknown';
 
-    // ── Step 4: Deduplication check ──────────────────────────────────────────
     let dedupResult;
     try {
       dedupResult = await checkAndRecord(
@@ -119,8 +103,8 @@ app.post(
       );
     } catch (err) {
       logger.error(`[${requestId}] Dedup DB error`, { message: err.message });
-      // Fail open: if DB is down, still ack to avoid Razorpay retry storm
-      // In production you might want to fail closed depending on your risk tolerance
+      // fail open here so a DB blip doesn't turn into a Razorpay retry storm.
+      // could argue for failing closed instead depending on risk tolerance
       return res.status(200).json({
         status: 'accepted',
         note: 'Dedup store unavailable; event accepted but may be reprocessed',
@@ -129,7 +113,7 @@ app.post(
     }
 
     if (dedupResult.isDuplicate) {
-      // ── Fast-ack duplicate: return 200 so Razorpay stops retrying ──────────
+      // still 200 here, otherwise Razorpay just keeps retrying
       const elapsedMs = Date.now() - startMs;
       logger.dup(`[${requestId}] Duplicate event — skipping. event_id=${eventId}`);
       return res.status(200).json({
@@ -141,10 +125,8 @@ app.post(
       });
     }
 
-    // ── Step 5: Fast-ack + async enqueue ─────────────────────────────────────
-    // Respond BEFORE starting business logic so Razorpay doesn't time out.
-    // The enqueue() call is synchronous (just pushes to an array); actual
-    // processing happens asynchronously via the worker loop in processor.js.
+    // respond first, process later - enqueue() just pushes to an array,
+    // the actual work happens in processor.js's worker loop
     enqueue(eventId, eventType, parsedPayload);
 
     const elapsedMs = Date.now() - startMs;
@@ -160,7 +142,7 @@ app.post(
   }
 );
 
-// ─── Admin: list recent events ───────────────────────────────────────────────
+// lists recent events, mostly for debugging
 app.get('/events', express.json(), async (_req, res) => {
   try {
     const { listEvents } = require('./dedup');
@@ -171,23 +153,19 @@ app.get('/events', express.json(), async (_req, res) => {
   }
 });
 
-// ─── Global JSON parser (for non-webhook routes) ─────────────────────────────
-// Placed AFTER the /webhook route definition so it doesn't affect webhook body
+// has to come after /webhook or it'd swallow the raw body
 app.use(express.json());
 
-// ─── 404 handler ────────────────────────────────────────────────────────────
 app.use((req, res) => {
   res.status(404).json({ error: `Route ${req.method} ${req.path} not found` });
 });
 
-// ─── Global error handler ────────────────────────────────────────────────────
 // eslint-disable-next-line no-unused-vars
 app.use((err, _req, res, _next) => {
   logger.error('Unhandled server error', { message: err.message, stack: err.stack });
   res.status(500).json({ error: 'Internal server error' });
 });
 
-// ─── Startup ─────────────────────────────────────────────────────────────────
 async function start() {
   try {
     await initDb();
@@ -204,7 +182,6 @@ async function start() {
   }
 }
 
-// ─── Graceful shutdown ───────────────────────────────────────────────────────
 process.on('SIGTERM', async () => {
   logger.warn('SIGTERM received — shutting down gracefully…');
   await closeDb();

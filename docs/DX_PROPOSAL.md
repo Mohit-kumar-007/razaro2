@@ -1,19 +1,16 @@
-# DX Proposal: Razorpay Webhook SDK Error Messages & Offline Testing
+# DX Proposal: better webhook error messages + an offline simulator
 
-**Author:** Razaro DX Toolkit  
-**Category:** Open Track — Backend Reliability  
-**Version:** 1.0.0  
+**Author:** Mohit Kumar
+**Track:** Open Track, Backend Reliability
 
 ---
 
-## Executive Summary
+Two things I think Razorpay's webhook DX is missing:
 
-This document proposes two concrete improvements to Razorpay's developer experience (DX) for webhooks:
+1. SDK error messages that say why a signature check failed, not just "invalid signature"
+2. An official offline simulator so people can test webhook integrations without a live account
 
-1. **Better SDK error messages** — replacing generic "invalid signature" errors with actionable, root-cause diagnostics
-2. **An official offline simulator** — letting developers test webhook integrations without a live Razorpay account
-
-Both proposals address real, recurring pain points confirmed across Razorpay's GitHub issue trackers for Python, PHP, Node.js, and Go SDKs.
+Both come from the same recurring complaint across the Python, PHP, Node.js, and Go issue trackers.
 
 ---
 
@@ -251,17 +248,13 @@ Existing `validateWebhookSignature()` calls continue to work. The new `verifyAnd
 
 ---
 
-## Conclusion
+## Bottom line
 
-Both proposals are low-cost, high-impact improvements:
+Neither of these is expensive to build:
 
 | Proposal | Effort | Impact |
 |----------|--------|--------|
-| Better error messages | Low — add 20 lines to SDK verifiers | Eliminates the #1 support question |
-| Official simulator CLI | Medium — package existing replayer | Makes CI testing possible, eliminates ngrok dependency |
+| Better error messages | Low, maybe 20 lines added to the SDK verifiers | Kills the #1 support question |
+| Official simulator CLI | Medium, mostly just packaging the existing replayer | Makes CI testing possible, no more ngrok |
 
-These are **Open Track** submissions addressing real backend reliability gaps. No AI features were added because the problems are fundamentally about clear error messages and test tooling — problems that are best solved with precise engineering, not model inference.
-
----
-
-*This DX Proposal was developed alongside a working reference implementation. See `src/verifier.js` for the error detection logic and `replayer/simulate.js` for the simulator.*
+Open Track, not an AI track, because both problems have a clean deterministic fix. There's a working version of both in this repo already: see `src/verifier.js` for the error detection and `replayer/simulate.js` for the simulator.

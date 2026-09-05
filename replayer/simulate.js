@@ -1,36 +1,14 @@
-/**
- * simulate.js — Razorpay Webhook Offline Replayer / Simulator
- *
- * Runs 4 scenarios that cover every reliability edge case without needing
- * a live Razorpay account. Uses the same WEBHOOK_SECRET as the server.
- *
- * Prerequisites:
- *   1. The webhook receiver must be running:  node src/server.js
- *   2. WEBHOOK_SECRET must match in both .env files (or be the same default)
- *
- * Usage:
- *   node replayer/simulate.js
- *
- * ─── SCENARIOS ───────────────────────────────────────────────────────────────
- *
- *  1. VALID PAYLOADS
- *     Sends payment.authorized and order.paid with correct HMAC signatures.
- *     Expected: 200 OK, events processed exactly once.
- *
- *  2. DUPLICATE REPLAY
- *     Re-sends the same event_id from Scenario 1 (simulates Razorpay's retry).
- *     Expected: 200 OK, events NOT reprocessed (dedup).
- *
- *  3. RE-SERIALISED BODY (THE #1 BUG)
- *     Signs the re-serialised JSON (JSON.parse → JSON.stringify) instead of
- *     the raw bytes. This is exactly how developers accidentally break HMAC.
- *     Expected: 400 Bad Request with the "CONFIRMED RE-SERIALISATION BUG" diagnostic.
- *
- *  4. OUT-OF-ORDER EVENTS
- *     Sends order.paid BEFORE payment.authorized for the same order.
- *     Expected: both accepted gracefully — no assumption about ordering.
- * ─────────────────────────────────────────────────────────────────────────────
- */
+// Offline replayer - fires 4 scenarios at a running receiver so you don't
+// need a live Razorpay account to test against. Needs the same
+// WEBHOOK_SECRET as the server (see .env).
+//
+// Run: node src/server.js, then node replayer/simulate.js in another terminal.
+//
+// 1. valid payloads, correct signatures -> both processed
+// 2. same event_id sent again (Razorpay retry) -> deduped, not reprocessed
+// 3. signature computed over re-serialised JSON instead of raw bytes ->
+//    rejected with the diagnostic message
+// 4. order.paid arrives before payment.authorized -> both still accepted
 
 'use strict';
 
@@ -45,30 +23,11 @@ const BASE_URL = process.env.RECEIVER_URL || `http://localhost:${process.env.POR
 const WEBHOOK_SECRET = process.env.WEBHOOK_SECRET || 'test_webhook_secret_razorpay_local';
 const WEBHOOK_URL = `${BASE_URL}/webhook`;
 
-// ─── Helpers ─────────────────────────────────────────────────────────────────
-
-/**
- * Compute HMAC-SHA256 signature over a body string/Buffer.
- * This replicates what Razorpay's servers do before sending a webhook.
- *
- * @param {string|Buffer} body
- * @param {string} secret
- * @returns {string} hex signature
- */
+// same thing Razorpay's servers do before sending a webhook
 function signBody(body, secret) {
   return crypto.createHmac('sha256', secret).update(body).digest('hex');
 }
 
-/**
- * Send a webhook to the receiver and return the result.
- *
- * @param {object} options
- * @param {string}         options.eventId    - X-Razorpay-Event-Id header value
- * @param {string}         options.bodyString - Raw body string to send
- * @param {string}         options.signature  - X-Razorpay-Signature header value
- * @param {string}         [options.label]    - Human-readable label for this request
- * @returns {Promise<{status: number, data: object}>}
- */
 async function sendWebhook({ eventId, bodyString, signature, label }) {
   try {
     const response = await axios.post(WEBHOOK_URL, bodyString, {
@@ -86,19 +45,12 @@ async function sendWebhook({ eventId, bodyString, signature, label }) {
   }
 }
 
-/**
- * Print a section header for each scenario.
- */
 function printScenarioHeader(num, title) {
   console.log('\n' + chalk.bold.white('═'.repeat(70)));
   console.log(chalk.bold.white(` SCENARIO ${num}: ${title}`));
   console.log(chalk.bold.white('═'.repeat(70)));
 }
 
-/**
- * Assert an expectation and print pass/fail.
- * Throws if the assertion fails so the overall test suite can track failures.
- */
 const results = [];
 function assert(description, actual, expected) {
   const pass = actual === expected;
@@ -107,8 +59,6 @@ function assert(description, actual, expected) {
   console.log(`     Expected: ${chalk.cyan(expected)}  Got: ${pass ? chalk.green(actual) : chalk.red(actual)}`);
   results.push({ description, pass });
 }
-
-// ─── Payload factories ────────────────────────────────────────────────────────
 
 function makePaymentAuthorized(paymentId = `pay_${uuidv4().slice(0, 14)}`, orderId = `order_${uuidv4().slice(0, 14)}`) {
   return {
@@ -173,12 +123,6 @@ function makeOrderPaid(orderId = `order_${uuidv4().slice(0, 14)}`, paymentId = `
   };
 }
 
-// ─── Scenario implementations ─────────────────────────────────────────────────
-
-/**
- * SCENARIO 1 — Valid payloads (payment.authorized + order.paid)
- * Both events signed correctly with raw bytes → both should be processed.
- */
 async function scenario1() {
   printScenarioHeader(1, 'Valid payloads with correct HMAC signatures');
 
@@ -209,14 +153,10 @@ async function scenario1() {
   assert('order.paid → 200 OK', res1b.status, 200);
   assert('order.paid → status=accepted', res1b.data.status, 'accepted');
 
-  // Save these for Scenario 2 (duplicate replay)
+  // scenario 2 resends these
   return { eventId1a, body1a, sig1a, eventId1b, body1b, sig1b };
 }
 
-/**
- * SCENARIO 2 — Duplicate replay (Razorpay retry simulation)
- * Re-sends the same event IDs from Scenario 1 → should dedup, not reprocess.
- */
 async function scenario2({ eventId1a, body1a, sig1a, eventId1b, body1b, sig1b }) {
   printScenarioHeader(2, 'Duplicate replay — same event_id resent (Razorpay retry simulation)');
 
@@ -233,31 +173,19 @@ async function scenario2({ eventId1a, body1a, sig1a, eventId1b, body1b, sig1b })
   assert('Duplicate order.paid → status=duplicate', res2b.data.status, 'duplicate');
 }
 
-/**
- * SCENARIO 3 — Re-serialised body (the #1 documented bug)
- * Signs JSON.stringify(JSON.parse(rawBody)) instead of rawBody.
- * → Must be rejected with the specific "CONFIRMED RE-SERIALISATION BUG" message.
- */
 async function scenario3() {
   printScenarioHeader(3, 'Re-serialised body — the #1 HMAC bug (JSON.parse → JSON.stringify before signing)');
 
   const eventId = `evt_${uuidv4().slice(0, 16)}`;
   const rawPayload = makePaymentAuthorized();
 
-  // ❌ BUG: Developer serialises the object, parses it, then re-serialises.
-  //   In practice this happens when the developer does:
-  //     const parsed = JSON.parse(req.body)   ← fine
-  //     const sig = hmac(JSON.stringify(parsed)) ← WRONG — re-serialised bytes
-  //
-  // The wire body is pretty-printed (2-space indent) to stand in for Razorpay's
-  // own encoding potentially differing from Node's default compact output (the
-  // docs' own example: "whitespace may be added or removed"). A naive re-stringify
-  // with no formatting args normalises that away — Node's JSON.stringify(JSON.parse(x))
-  // is a byte-for-byte no-op on already-compact ASCII JSON, so without this the
-  // "bug" body and the correct body would be identical and this scenario couldn't
-  // demonstrate anything.
+  // the "wire" body is pretty-printed on purpose. if it were already compact,
+  // JSON.stringify(JSON.parse(x)) is a no-op in Node and there'd be nothing
+  // for this scenario to actually catch - found that out the hard way while
+  // testing this, the first version of this scenario always passed even
+  // when the signatures were identical
   const originalBody = JSON.stringify(rawPayload, null, 2);
-  const reserialisedBody = JSON.stringify(JSON.parse(originalBody)); // compact — what the buggy code hashes
+  const reserialisedBody = JSON.stringify(JSON.parse(originalBody)); // compact - what the buggy code hashes
 
   // Sign the re-serialised body (the bug) but SEND the original body
   const buggySignature = signBody(reserialisedBody, WEBHOOK_SECRET);
@@ -297,11 +225,6 @@ async function scenario3() {
   }
 }
 
-/**
- * SCENARIO 4 — Out-of-order events
- * Sends order.paid BEFORE payment.authorized for the same order.
- * The receiver must accept and process both without crashing or throwing.
- */
 async function scenario4() {
   printScenarioHeader(4, 'Out-of-order events — order.paid before payment.authorized');
 
@@ -335,8 +258,6 @@ async function scenario4() {
   assert('payment.authorized (late) → 200 OK', res4b.status, 200);
   assert('payment.authorized (late) → status=accepted', res4b.data.status, 'accepted');
 }
-
-// ─── Main runner ──────────────────────────────────────────────────────────────
 
 async function main() {
   console.log(chalk.bold.magenta('\n╔══════════════════════════════════════════════════════════════════════╗'));
@@ -374,7 +295,6 @@ async function main() {
   await scenario4();
   await new Promise((r) => setTimeout(r, 500)); // wait for async processor
 
-  // ─── Summary ────────────────────────────────────────────────────────────────
   console.log('\n' + chalk.bold.white('═'.repeat(70)));
   console.log(chalk.bold.white(' RESULTS SUMMARY'));
   console.log(chalk.bold.white('═'.repeat(70)));

@@ -1,6 +1,29 @@
 # Razorpay Webhook Reliability & DX Toolkit
 
-> **Open Track Submission** — Solving the two most documented Razorpay webhook pain points: signature mismatch due to JSON re-serialisation, and duplicate event processing from at-least-once delivery.
+> Open Track submission. Fixes the two Razorpay webhook problems that keep showing up in their own SDK issue trackers: signature verification breaking because of JSON re-serialisation, and duplicate processing from at-least-once delivery.
+
+---
+
+## Proof it works
+
+Ran the offline simulator against a live instance of the receiver. 15/15 assertions passed, including the actual signature-bug detection, which is the part that matters:
+
+![Scenario 3: re-serialisation bug detected and diagnosed](docs/media/scenario3-bug-detection.svg)
+
+![Final results: all 15 assertions passed](docs/media/results-summary.svg)
+
+Full unedited terminal output from that run is in [`docs/media/sample-run.log`](docs/media/sample-run.log) if you want to check it line by line.
+
+---
+
+## The problem
+
+Razorpay webhooks use at-least-once delivery with HMAC-SHA256 signatures. Two things keep going wrong for people:
+
+1. **Signature verification fails.** People hash the re-parsed JSON body instead of the raw bytes Razorpay actually signed. Same complaint, three separate SDKs: [razorpay-python #65](https://github.com/razorpay/razorpay-python/issues/65), [razorpay-php #48](https://github.com/razorpay/razorpay-php/issues/48), [razorpay-node #434](https://github.com/razorpay/razorpay-node/issues/434).
+2. **Duplicate processing.** At-least-once delivery means retries show up as separate requests. No dedup logic means an app can credit the same payment twice. Razorpay's own docs confirm retries happen with exponential backoff over 24h ([webhook docs](https://razorpay.com/docs/webhooks/validate-test/)).
+
+That's not a one-off complaint, it's the same issue showing up independently across three SDKs, which is why we picked it as something worth fixing at the receiver level instead of making up a problem.
 
 ---
 
@@ -39,7 +62,7 @@
 
 ## Why This Matters
 
-### Bug #1: Signature Mismatch (the most common Razorpay issue)
+### Bug #1: signature mismatch
 
 Razorpay signs the **raw HTTP body bytes**. If you parse the body with `express.json()` first and then call `JSON.stringify()` to re-serialise it before hashing, you get different bytes → different HMAC → 400 error.
 
@@ -55,11 +78,11 @@ app.post('/webhook', express.raw({ type: 'application/json' }), handler)
 const sig = crypto.createHmac('sha256', secret).update(req.body).digest('hex')
 ```
 
-This toolkit's verifier **detects** this bug and tells you exactly what went wrong.
+The verifier in this repo catches exactly this case and tells you what actually went wrong (see the screenshot above), instead of just saying "invalid signature."
 
-### Bug #2: Duplicate Processing
+### Bug #2: duplicate processing
 
-Razorpay uses at-least-once delivery. Without deduplication, the same event can be processed multiple times (e.g., double-crediting a payment). This toolkit uses a PostgreSQL `PRIMARY KEY` constraint for atomic, race-condition-free deduplication.
+Razorpay uses at-least-once delivery, so without dedup logic the same event can get processed twice (double-crediting a payment, for example). Handled here with a Postgres `PRIMARY KEY` constraint, atomic and race-condition-free, plus an `attempts` counter so you can see how many times Razorpay actually retried an event.
 
 ---
 
@@ -77,7 +100,8 @@ razaro 2/
 ├── replayer/
 │   └── simulate.js     # 4-scenario offline simulator (no Razorpay account needed)
 ├── docs/
-│   └── DX_PROPOSAL.md  # Proposed SDK error messages + simulator design
+│   ├── DX_PROPOSAL.md  # Proposed SDK error messages + simulator design
+│   └── media/          # screenshots + full log from an actual run, see "Proof it works" above
 ├── .env.example        # Environment variables template
 ├── package.json
 └── README.md
@@ -254,12 +278,9 @@ See [`docs/DX_PROPOSAL.md`](docs/DX_PROPOSAL.md) for:
 
 ---
 
-## Submission Note
+## Submission note
 
-This is an **Open Track** submission addressing real backend reliability gaps:
-
-- **Project 2** solves the documented #1 Razorpay webhook pain point (re-serialisation causing HMAC failures) and the #2 pain point (duplicate processing from at-least-once delivery)
-- AI was not incorporated because these problems are fundamentally about precise error messages and test tooling — engineering problems with clear, deterministic solutions that don't benefit from probabilistic inference
+Open Track, not one of the AI tracks, on purpose. This project fixes a documented backend reliability problem (webhook signature failures + duplicate processing), and both of those have exact, deterministic fixes. There's nothing here that would benefit from a model in the loop, so I didn't force one in just to check a box.
 
 ---
 
